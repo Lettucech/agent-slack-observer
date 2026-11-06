@@ -16,6 +16,8 @@ test("enriches workspace and channel names without requesting Slack message hist
       metadataLookupDue: async () => ({ workspace: true, channel: true }),
       saveWorkspaceMetadata: async (...values: string[]) => { saved.push(["workspace", ...values]); },
       saveChannelMetadata: async (...values: string[]) => { saved.push(["channel", ...values]); },
+      observerSettings: async () => ({ conversationNameFilterTerms: "" }),
+      disableChannelIfNameFiltered: async () => false,
       saveMetadataError: async () => assert.fail("metadata lookup should not fail"),
     };
     const sync = new SlackMetadataSync("xoxb-test", database as never);

@@ -3,7 +3,7 @@ import type { StoredMessage, ThreadCheckpoint } from "./types.js";
 import type { UserVisibleConversation } from "./slack-conversations.js";
 import { defaultSettings, type ObserverSettings } from "./settings.js";
 import { conversationTypeFromSlackChannel, conversationTypeFromStoredValue, type ConversationType } from "./slack-conversation-type.js";
-import { filterPatterns, parseFilterTerms } from "./conversation-filter.js";
+import { conversationNameMatchesFilter, filterPatterns, parseFilterTerms } from "./conversation-filter.js";
 
 export type SlackEnvelope = { event_id?: unknown; team_id?: unknown; api_app_id?: unknown; type?: unknown; event?: unknown };
 export type SlackHistoryMessage = Record<string, unknown> & { ts: string; type?: string; thread_ts?: string; reply_count?: number; latest_reply?: string };
@@ -171,7 +171,7 @@ export class Database {
     );
     if (insert.rowCount === 0) return { inserted: false };
     const eventSequence = Number(insert.rows[0].event_sequence);
-    if (event.type === "message" && typeof event.channel === "string" && typeof event.ts === "string" && await this.observationTargetIsEnabled(workspaceId, event.channel)) {
+    if (event.type === "message" && typeof event.channel === "string" && typeof event.ts === "string" && await this.ensureObservationTargetEnabled(workspaceId, event.channel)) {
       await this.saveChannelConversationType(workspaceId, event.channel, conversationTypeFromSlackChannel(event));
       await this.insertMessageIfAbsent(eventId, eventSequence, workspaceId, event.channel, event, new Date().toISOString());
     }
@@ -286,7 +286,9 @@ export class Database {
           ON CONFLICT (workspace_id) DO UPDATE SET workspace_name = EXCLUDED.workspace_name, last_synced_at = now(), last_attempted_at = now(), last_error = NULL`, [workspaceId, workspaceName]);
       }
       for (const conversation of conversations) {
-        await client.query(`INSERT INTO observation_targets (workspace_id, channel_id, enabled) VALUES ($1, $2, false)
+        // Newly discovered conversations are included by default; an existing row keeps its
+        // enabled value so manual exclusions and name-filter exclusions survive re-discovery.
+        await client.query(`INSERT INTO observation_targets (workspace_id, channel_id, enabled) VALUES ($1, $2, true)
           ON CONFLICT (workspace_id, channel_id) DO UPDATE SET updated_at = now()`, [workspaceId, conversation.channelId]);
         await client.query(`INSERT INTO channel_metadata (workspace_id, channel_id, channel_name, conversation_type, last_synced_at, last_attempted_at, last_error)
           VALUES ($1, $2, $3, $4, now(), now(), NULL)
@@ -621,6 +623,25 @@ export class Database {
   private async observationTargetIsEnabled(workspaceId: string, channelId: string): Promise<boolean> {
     const result = await this.pool.query<{ enabled: boolean }>("SELECT enabled FROM observation_targets WHERE workspace_id = $1 AND channel_id = $2", [workspaceId, channelId]);
     return result.rows[0]?.enabled === true;
+  }
+  /**
+   * Ensures an observation target row exists and reports coverage. A conversation seen for the
+   * first time is included by default (the column default); an existing row keeps its enabled
+   * value, so manual and name-filter exclusions survive later events.
+   */
+  private async ensureObservationTargetEnabled(workspaceId: string, channelId: string): Promise<boolean> {
+    const result = await this.pool.query<{ enabled: boolean }>(
+      `INSERT INTO observation_targets (workspace_id, channel_id) VALUES ($1, $2)
+       ON CONFLICT (workspace_id, channel_id) DO UPDATE SET updated_at = now()
+       RETURNING enabled`, [workspaceId, channelId]);
+    return result.rows[0]?.enabled === true;
+  }
+  /** Turns coverage off and purges stored data when a resolved display name matches the coverage name filter. */
+  async disableChannelIfNameFiltered(workspaceId: string, channelId: string, displayName: string, rawTerms: string): Promise<boolean> {
+    if (!conversationNameMatchesFilter(displayName, parseFilterTerms(rawTerms))) return false;
+    await this.setObservationTargetEnabled(workspaceId, channelId, false);
+    await this.purgeConversationData(workspaceId, channelId);
+    return true;
   }
   private async upsertTarget(workspaceId: string, channelId: string): Promise<void> { await this.pool.query(`INSERT INTO observation_targets (workspace_id, channel_id) VALUES ($1, $2) ON CONFLICT (workspace_id, channel_id) DO UPDATE SET updated_at = now()`, [workspaceId, channelId]); }
   private async saveChannelConversationType(workspaceId: string, channelId: string, conversationType: ConversationType): Promise<void> { await this.pool.query(`INSERT INTO channel_metadata (workspace_id, channel_id, conversation_type) VALUES ($1, $2, $3) ON CONFLICT (workspace_id, channel_id) DO UPDATE SET conversation_type = CASE WHEN EXCLUDED.conversation_type = 'unknown' THEN channel_metadata.conversation_type ELSE EXCLUDED.conversation_type END`, [workspaceId, channelId, conversationType]); }

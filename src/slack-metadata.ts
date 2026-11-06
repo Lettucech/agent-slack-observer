@@ -41,6 +41,9 @@ export class SlackMetadataSync {
         const details = isObject(channel.channel) ? channel.channel : {};
         const displayName = resolvePeople ? await this.displayNames.resolve(details) : name ?? channelId;
         await this.database.saveChannelMetadata(workspaceId, channelId, displayName ?? channelId, conversationTypeFromSlackChannel(details));
+        // Coverage is default-on, so the name filter must bite as soon as a display name is known.
+        const settings = await this.database.observerSettings();
+        await this.database.disableChannelIfNameFiltered(workspaceId, channelId, displayName ?? channelId, settings.conversationNameFilterTerms);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Slack metadata lookup failed";

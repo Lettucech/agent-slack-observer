@@ -55,7 +55,7 @@ test("does not create a consumer message for a disabled observation target", asy
     query: async (text: string, values?: unknown[]) => {
       queries.push({ text, values });
       if (text.includes("INSERT INTO slack_events")) return { rowCount: 1, rows: [{ event_sequence: "1" }] };
-      if (text.includes("SELECT enabled FROM observation_targets")) return { rowCount: 1, rows: [{ enabled: false }] };
+      if (text.includes("INSERT INTO observation_targets")) return { rowCount: 1, rows: [{ enabled: false }] };
       throw new Error(`Unexpected query: ${text}`);
     },
   };
@@ -64,6 +64,9 @@ test("does not create a consumer message for a disabled observation target", asy
 
   assert.equal(queries.length, 2);
   assert.equal(queries.some((query) => query.text.includes("INSERT INTO messages")), false);
+  const upsert = queries.find((query) => query.text.includes("INSERT INTO observation_targets"));
+  assert.ok(upsert);
+  assert.equal(upsert.text.includes("false"), false, "the upsert must rely on the enabled column default, never pin false");
 });
 
 test("stores normalized changed text for an enabled observation target", async () => {
@@ -73,7 +76,7 @@ test("stores normalized changed text for an enabled observation target", async (
     query: async (text: string, values?: unknown[]) => {
       queries.push({ text, values });
       if (text.includes("INSERT INTO slack_events")) return { rowCount: 1, rows: [{ event_sequence: "1" }] };
-      if (text.includes("SELECT enabled FROM observation_targets")) return { rowCount: 1, rows: [{ enabled: true }] };
+      if (text.includes("INSERT INTO observation_targets")) return { rowCount: 1, rows: [{ enabled: true }] };
       if (text.includes("INSERT INTO channel_metadata")) return { rowCount: 1, rows: [] };
       if (text.includes("SELECT event_id FROM messages")) return { rowCount: 0, rows: [] };
       if (text.includes("INSERT INTO messages")) return { rowCount: 1, rows: [] };
@@ -85,6 +88,45 @@ test("stores normalized changed text for an enabled observation target", async (
 
   const insert = queries.find((query) => query.text.includes("INSERT INTO messages"));
   assert.equal(insert?.values?.[8], "After edit");
+});
+
+test("registers newly discovered conversations as enabled without flipping existing targets", async () => {
+  const queries: Array<{ text: string; values: unknown[] | undefined }> = [];
+  const client = {
+    query: async (text: string, values?: unknown[]) => { queries.push({ text, values }); return { rowCount: 1, rows: [] }; },
+    release: () => {},
+  };
+  const database = Object.create(Database.prototype) as Database;
+  (database as unknown as { pool: { connect: () => Promise<typeof client> } }).pool = { connect: async () => client };
+
+  await database.registerUserVisibleConversations("T1", "Workspace", [{ channelId: "C-new", channelName: "new-channel", conversationType: "public_channel" }]);
+
+  const target = queries.find((query) => query.text.includes("INSERT INTO observation_targets"));
+  assert.deepEqual(target?.values, ["T1", "C-new"]);
+  assert.match(target?.text ?? "", /VALUES \(\$1, \$2, true\)/);
+  assert.equal(target?.text.includes("SET enabled"), false, "the conflict path must not touch enabled, so exclusions survive re-discovery");
+});
+
+test("excludes and purges a conversation whose display name matches the coverage filter", async () => {
+  const queries: Array<{ text: string; values: unknown[] | undefined }> = [];
+  const client = {
+    query: async (text: string, values?: unknown[]) => { queries.push({ text, values }); return { rowCount: 1, rows: [] }; },
+    release: () => {},
+  };
+  const database = Object.create(Database.prototype) as Database;
+  (database as unknown as { pool: { query: (text: string, values?: unknown[]) => Promise<unknown>; connect: () => Promise<typeof client> } }).pool = {
+    query: async (text: string, values?: unknown[]) => { queries.push({ text, values }); return { rowCount: 1, rows: [{ enabled: true }] }; },
+    connect: async () => client,
+  };
+
+  assert.equal(await database.disableChannelIfNameFiltered("T1", "C-hr", "hr-salary-talk", "hr"), true);
+  const disable = queries.find((query) => query.text.includes("UPDATE observation_targets SET enabled"));
+  assert.equal(disable?.values?.[2], false);
+  assert.equal(queries.some((query) => query.text.includes("DELETE FROM messages")), true, "filter exclusions must purge stored data");
+
+  queries.length = 0;
+  assert.equal(await database.disableChannelIfNameFiltered("T1", "C-app", "app-team-discussion", "hr"), false);
+  assert.equal(queries.length, 0);
 });
 
 test("reports database connectivity and keeps the last connection error visible", async () => {
