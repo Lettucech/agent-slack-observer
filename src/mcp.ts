@@ -181,24 +181,29 @@ function addAckTokens(batch: ReturnType<typeof makeDigestBatch>, consumerId: str
     return eventIds.length ? { ...group, ackToken: signReceipt({ id: randomUUID(), consumerId, eventIds: [...new Set(eventIds)], expiresAt: Date.now() + RECEIPT_TTL_MS, ...(thread ? { thread } : {}) }, secret) } : group;
   }) };
 }
-function signReceipt(receipt: Receipt, secret: string): string {
+export function signReceipt(receipt: Receipt, secret: string): string {
   const payload = Buffer.from(JSON.stringify(receipt)).toString("base64url");
   return `${payload}.${createHmac("sha256", secret).update(payload).digest("base64url")}`;
 }
-function readReceipt(token: string, secret: string): Receipt {
-  const [payload, signature, extra] = token.split(".");
-  if (!payload || !signature || extra) throw new Error("Invalid acknowledgement receipt");
+export function readReceipt(token: string, secret: string): Receipt {
+  // Agents copy these opaque tokens between tool results; tolerate the common
+  // copy artifacts (whitespace, line wraps, wrapping quotes/backticks/brackets).
+  const cleaned = token.replace(/\s+/g, "").replace(/^[`"'<[]+|[`"'>\]]+$/g, "");
+  const [payload, signature, extra] = cleaned.split(".");
+  if (!payload || !signature || extra) throw new Error(INVALID_RECEIPT);
   const expected = createHmac("sha256", secret).update(payload).digest("base64url");
-  if (signature.length !== expected.length || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) throw new Error("Invalid acknowledgement receipt");
+  if (signature.length !== expected.length || !timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) throw new Error(INVALID_RECEIPT);
   let receipt: unknown;
-  try { receipt = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); } catch { throw new Error("Invalid acknowledgement receipt"); }
-  if (!receipt || typeof receipt !== "object") throw new Error("Invalid acknowledgement receipt");
+  try { receipt = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); } catch { throw new Error(INVALID_RECEIPT); }
+  if (!receipt || typeof receipt !== "object") throw new Error(INVALID_RECEIPT);
   const item = receipt as Partial<Receipt>;
-  if (typeof item.consumerId !== "string" || !Array.isArray(item.eventIds) || !item.eventIds.every((id) => typeof id === "string") || typeof item.expiresAt !== "number" || item.expiresAt < Date.now()) throw new Error("Acknowledgement receipt expired or invalid");
+  if (typeof item.consumerId !== "string" || !Array.isArray(item.eventIds) || !item.eventIds.every((id) => typeof id === "string") || typeof item.expiresAt !== "number" || item.expiresAt < Date.now()) throw new Error(EXPIRED_RECEIPT);
   const thread = item.thread;
-  if (thread && (typeof thread !== "object" || typeof thread.workspaceId !== "string" || typeof thread.channelId !== "string" || typeof thread.threadTs !== "string" || typeof thread.coveredThroughTs !== "string")) throw new Error("Invalid acknowledgement receipt");
-  return { id: typeof item.id === "string" ? item.id : createHash("sha256").update(token).digest("hex"), consumerId: item.consumerId, eventIds: item.eventIds, expiresAt: item.expiresAt, ...(thread ? { thread } : {}) };
+  if (thread && (typeof thread !== "object" || typeof thread.workspaceId !== "string" || typeof thread.channelId !== "string" || typeof thread.threadTs !== "string" || typeof thread.coveredThroughTs !== "string")) throw new Error(INVALID_RECEIPT);
+  return { id: typeof item.id === "string" ? item.id : createHash("sha256").update(cleaned).digest("hex"), consumerId: item.consumerId, eventIds: item.eventIds, expiresAt: item.expiresAt, ...(thread ? { thread } : {}) };
 }
+const INVALID_RECEIPT = "Invalid acknowledgement receipt. Pass the ackToken verbatim from the latest get_digest_batches / get_message_digest / get_thread_digest response — never retype, shorten, or reuse a token from an older fetch. If it still fails, re-fetch the batches and use the fresh token.";
+const EXPIRED_RECEIPT = "Acknowledgement receipt expired or invalid. Re-fetch the batches with get_digest_batches and acknowledge with the fresh ackToken.";
 
 type McpTransportFactory = typeof createMcpTransport;
 

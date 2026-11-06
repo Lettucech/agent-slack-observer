@@ -3,7 +3,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { NextFunction, Request, Response } from "express";
-import { createMcpRequestHandler, createMcpTransport } from "../src/mcp.js";
+import { createMcpRequestHandler, createMcpTransport, readReceipt, signReceipt } from "../src/mcp.js";
 import type { Database } from "../src/db.js";
 import type { StoredMessage } from "../src/types.js";
 
@@ -149,6 +149,22 @@ test("continues an oversized message without dropping text", async () => {
     await client.close();
     await server.close();
   }
+});
+
+test("verifies a receipt verbatim and tolerates agent copy artifacts", () => {
+  const token = signReceipt({ id: "r1", consumerId: "hermes-vault-digest", eventIds: ["Ev1"], expiresAt: Date.now() + 60_000 }, "secret");
+  assert.equal(readReceipt(token, "secret").consumerId, "hermes-vault-digest");
+  assert.equal(readReceipt(`\n  ${token}  \n`, "secret").consumerId, "hermes-vault-digest");
+  assert.equal(readReceipt(`\`${token}\``, "secret").consumerId, "hermes-vault-digest");
+  assert.equal(readReceipt(token.replace(".", " . "), "secret").eventIds[0], "Ev1");
+});
+
+test("rejects a mangled receipt with actionable recovery guidance", () => {
+  const token = signReceipt({ id: "r2", consumerId: "hermes", eventIds: ["Ev1"], expiresAt: Date.now() + 60_000 }, "secret");
+  assert.throws(() => readReceipt(`${token}x`, "secret"), /ackToken verbatim .*re-fetch the batches/i);
+  assert.throws(() => readReceipt(token.slice(0, -4), "secret"), /ackToken verbatim/i);
+  const stale = signReceipt({ id: "r3", consumerId: "hermes", eventIds: ["Ev1"], expiresAt: Date.now() - 1 }, "secret");
+  assert.throws(() => readReceipt(stale, "secret"), /expired or invalid.*re-fetch/i);
 });
 
 test("normalizes numeric Slack timestamps coerced by an MCP client", async () => {
